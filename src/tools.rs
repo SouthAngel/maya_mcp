@@ -38,10 +38,10 @@ fn value_to_text(v: &Value) -> String {
 /// python op 的成功响应 → 展示文本
 fn render_python_result(resp: &Value) -> String {
     let mut parts = Vec::new();
-    if let Some(so) = resp.get("stdout").and_then(Value::as_str) {
-        if !so.trim().is_empty() {
-            parts.push(format!("stdout:\n{}", so.trim_end()));
-        }
+    if let Some(so) = resp.get("stdout").and_then(Value::as_str)
+        && !so.trim().is_empty()
+    {
+        parts.push(format!("stdout:\n{}", so.trim_end()));
     }
     if let Some(r) = resp.get("result") {
         parts.push(format!("result:\n{}", value_to_text(r)));
@@ -119,8 +119,10 @@ impl MayaMcp {
     }
 
     /// 检查与 Maya listener 的连接是否正常
-    #[tool(description = "检查与 Maya listener 的连接。返回 Maya 版本号；失败说明 listener 未启动。\
-         使用短超时（探测超时而非工具执行超时），适合快速探活。")]
+    #[tool(
+        description = "检查与 Maya listener 的连接。返回 Maya 版本号；失败说明 listener 未启动。\
+         使用短超时（探测超时而非工具执行超时），适合快速探活。"
+    )]
     async fn check_connection(&self) -> Result<CallToolResult, McpError> {
         let mut client = MayaClient::from_env();
         client.timeout = status::probe_timeout();
@@ -128,7 +130,11 @@ impl MayaMcp {
             Ok((ms, ver)) => {
                 log_info!("tool=check_connection ok {}ms", ms);
                 Ok(CallToolResult::success(vec![ContentBlock::text(truncate(
-                    if ver.is_empty() { "pong".to_string() } else { ver },
+                    if ver.is_empty() {
+                        "pong".to_string()
+                    } else {
+                        ver
+                    },
                 ))]))
             }
             Err(e) => {
@@ -139,8 +145,10 @@ impl MayaMcp {
     }
 
     /// Maya Listener 状态报告
-    #[tool(description = "生成 Maya Listener 状态报告：实时探测连接可用性与响应延迟，\
-         并汇总后台周期监控的历史可用率。状态码: UP(正常) / DEGRADED(可用但延迟高) / DOWN(不可用)。")]
+    #[tool(
+        description = "生成 Maya Listener 状态报告：实时探测连接可用性与响应延迟，\
+         并汇总后台周期监控的历史可用率。状态码: UP(正常) / DEGRADED(可用但延迟高) / DOWN(不可用)。"
+    )]
     async fn maya_status_report(&self) -> Result<CallToolResult, McpError> {
         let client = MayaClient::from_env();
         let mut probe_client = client.clone();
@@ -149,8 +157,23 @@ impl MayaMcp {
         // 实时探测（await 期间不持有锁）
         let (status_code, probe_line) = match status::probe_once(&probe_client).await {
             Ok((ms, ver)) => {
-                let code = if ms >= status::DEGRADE_MS { "DEGRADED" } else { "UP" };
-                (code, format!("{} ms | Maya: {}", ms, if ver.is_empty() { "(无版本信息)" } else { &ver }))
+                let code = if ms >= status::DEGRADE_MS {
+                    "DEGRADED"
+                } else {
+                    "UP"
+                };
+                (
+                    code,
+                    format!(
+                        "{} ms | Maya: {}",
+                        ms,
+                        if ver.is_empty() {
+                            "(无版本信息)"
+                        } else {
+                            &ver
+                        }
+                    ),
+                )
             }
             Err(e) => ("DOWN", format!("error: {}", e)),
         };
@@ -166,16 +189,18 @@ impl MayaMcp {
             } else {
                 Some(lats.iter().sum::<u128>() / lats.len() as u128)
             };
-            let last_err = q
-                .iter()
-                .rev()
-                .find(|s| !s.ok)
-                .map(|s| (s.error.clone().unwrap_or_default(), s.at.elapsed().as_secs()));
-            let last_ok = q
-                .iter()
-                .rev()
-                .find(|s| s.ok)
-                .map(|s| (s.at.elapsed().as_secs(), s.version.clone().unwrap_or_default()));
+            let last_err = q.iter().rev().find(|s| !s.ok).map(|s| {
+                (
+                    s.error.clone().unwrap_or_default(),
+                    s.at.elapsed().as_secs(),
+                )
+            });
+            let last_ok = q.iter().rev().find(|s| s.ok).map(|s| {
+                (
+                    s.at.elapsed().as_secs(),
+                    s.version.clone().unwrap_or_default(),
+                )
+            });
             (total, ok_n, avg_ms, last_err, last_ok)
         };
 
@@ -184,7 +209,7 @@ impl MayaMcp {
             format!("状态: {}", status_code),
             format!("端点: {}:{}", client.host, client.port),
             format!(
-                "探测: TCP+ping | 超时 {}s | 监控间隔 {}s",
+                "探测: UDP+ping | 超时 {}s | 监控间隔 {}s",
                 status::probe_timeout().as_secs(),
                 self.probe_interval.as_secs()
             ),
@@ -201,7 +226,9 @@ impl MayaMcp {
                 ok_n,
                 total,
                 pct,
-                avg_ms.map(|m| format!(", 平均延迟 {} ms", m)).unwrap_or_default()
+                avg_ms
+                    .map(|m| format!(", 平均延迟 {} ms", m))
+                    .unwrap_or_default()
             ));
         }
         match last_err {
@@ -230,14 +257,22 @@ impl MayaMcp {
          支持多条语句，最后一条\"表达式语句\"的值会作为 result 返回；print 输出会作为 stdout 返回。\
          命名空间已预置：cmds (maya.cmds)、mel (maya.mel)、om2 (maya.api.OpenMaya)。\
          执行报错时会返回完整的错误信息，可据此修正代码后重试。")]
-    async fn eval_python(&self, Parameters(args): Parameters<CodeArgs>) -> Result<CallToolResult, McpError> {
+    async fn eval_python(
+        &self,
+        Parameters(args): Parameters<CodeArgs>,
+    ) -> Result<CallToolResult, McpError> {
         run_tool("python", &args.code, json!({}), render_python_result).await
     }
 
     /// 在 Maya 中执行 MEL 代码
-    #[tool(description = "在已打开的 Maya 的主线程中执行 MEL 脚本并返回结果（MEL 的返回值是字符串）。\
-         执行报错时会返回 MEL 错误信息。")]
-    async fn eval_mel(&self, Parameters(args): Parameters<CodeArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "在已打开的 Maya 的主线程中执行 MEL 脚本并返回结果（MEL 的返回值是字符串）。\
+         执行报错时会返回 MEL 错误信息。"
+    )]
+    async fn eval_mel(
+        &self,
+        Parameters(args): Parameters<CodeArgs>,
+    ) -> Result<CallToolResult, McpError> {
         run_tool("mel", &args.code, json!({}), |resp| {
             resp.get("result")
                 .map(value_to_text)
@@ -247,8 +282,10 @@ impl MayaMcp {
     }
 
     /// 列出场景节点
-    #[tool(description = "列出当前 Maya 场景中的节点（长名）。可用 type_filter 按类型过滤，\
-         limit 限制返回数量（默认 200）。返回 total/shown/nodes/truncated。")]
+    #[tool(
+        description = "列出当前 Maya 场景中的节点（长名）。可用 type_filter 按类型过滤，\
+         limit 限制返回数量（默认 200）。返回 total/shown/nodes/truncated。"
+    )]
     async fn list_scene_nodes(
         &self,
         Parameters(args): Parameters<ListNodesArgs>,
@@ -259,9 +296,16 @@ __tf = __mcp_args__.get("type_filter") or None
 __limit = __mcp_args__.get("limit") or 200
 __nodes = cmds.ls(type=__tf, long=True) if __tf else cmds.ls(long=True)
 {"total": len(__nodes), "shown": min(len(__nodes), __limit), "nodes": __nodes[:__limit], "truncated": len(__nodes) > __limit}"#;
-        run_tool("python", code, json!({"type_filter": args.type_filter, "limit": limit}), |resp| {
-            resp.get("result").map(value_to_text).unwrap_or_else(|| "执行成功".into())
-        })
+        run_tool(
+            "python",
+            code,
+            json!({"type_filter": args.type_filter, "limit": limit}),
+            |resp| {
+                resp.get("result")
+                    .map(value_to_text)
+                    .unwrap_or_else(|| "执行成功".into())
+            },
+        )
         .await
     }
 
@@ -281,7 +325,9 @@ __nodes = cmds.ls(type=__tf, long=True) if __tf else cmds.ls(long=True)
     }
 
     /// 获取场景概要信息
-    #[tool(description = "获取 Maya 场景概要：文件路径、是否修改、单位、上轴向、帧范围、当前帧、渲染器、按类型的节点计数。")]
+    #[tool(
+        description = "获取 Maya 场景概要：文件路径、是否修改、单位、上轴向、帧范围、当前帧、渲染器、按类型的节点计数。"
+    )]
     async fn get_scene_info(&self) -> Result<CallToolResult, McpError> {
         let code = r#"import maya.cmds as cmds
 __counts = {}
@@ -300,7 +346,9 @@ for __n in cmds.ls():
  "renderer": cmds.getAttr("defaultRenderGlobals.currentRenderer"),
  "node_count_by_type": dict(sorted(__counts.items(), key=lambda kv: -kv[1])[:20])}"#;
         run_tool("python", code, json!({}), |resp| {
-            resp.get("result").map(value_to_text).unwrap_or_else(|| "执行成功".into())
+            resp.get("result")
+                .map(value_to_text)
+                .unwrap_or_else(|| "执行成功".into())
         })
         .await
     }

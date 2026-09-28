@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""maya_mcp_listener.py -- 在已打开的 Maya 内部运行的 TCP listener。
+"""maya_mcp_listener.py -- 在已打开的 Maya 内部运行的 UDP listener。
 
 供 maya-mcp (Rust MCP 服务) 连接,在 Maya 主线程中执行 Python / MEL 代码并返回结果。
 兼容 Python 2.6/2.7 (Maya 2014~2020) 与 Python 3 (Maya 2022+)。
@@ -20,10 +20,13 @@
         lowestPriority=True,
     )
 
-协议: 每行一个 JSON 对象(UTF-8, 以 \\n 结尾)。
+协议: 一个 datagram 承载一个 JSON 对象(UTF-8)。
     请求: {"id": 1, "op": "ping"|"python"|"mel", "code": "...", "args": {...}(可选,仅 python)}
     响应: {"id": 1, "ok": true, "result": ..., "stdout": "..."}
           {"id": 1, "ok": false, "error": "...", "traceback": "...", "stdout": "..."}
+
+UDP 客户端会对同一请求重发(丢包/超时),因此本端按 id 做去重: 同一 id 只执行一次,
+重复到达的请求直接回放缓存结果,避免脚本被重复执行。
 
 python 执行命名空间已预置: cmds、mel、om2,以及请求参数 __mcp_args__ (dict)。
 多语句支持: 最后一条"表达式语句"的值会作为 result 返回。
@@ -74,10 +77,16 @@ except NameError:
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5055
+# 单个 UDP datagram 的载荷上限(与 Rust 端一致),超出时回错误而非发送残缺响应
+MAX_PAYLOAD = 60000
+# 已完成请求的响应缓存上限,用于对重发请求去重
+_CACHE_LIMIT = 64
 
 _NO_RESULT = object()
 # RLock: start(force=True) 在持锁状态下会调用 stop(), 非重入 Lock 会自死锁
-_state = {"server": None, "thread": None, "lock": threading.RLock()}
+_state = {"server": None, "thread": None, "running": False, "lock": threading.RLock()}
+# id -> 响应 payload(不含 addr), 用于重发去重
+_cache = {}
 
 
 def _log(msg):
@@ -196,59 +205,98 @@ def _run_in_main_thread(op, code, args):
         }
 
 
-def _handle_line(line):
-    """处理一行请求, 返回 (payload, op)。op 用于心跳静默判断。"""
-    try:
-        req = json.loads(line.decode("utf-8"))
-    except Exception as e:
-        return {"id": None, "ok": False, "error": "bad request: %s" % e}, None
-    req_id = req.get("id")
+def _dispatch(req):
+    """执行一次请求, 返回 payload dict(不含 id)。
+
+    Maya 中 cmds 只能在主线程执行,故此处派发回主线程并阻塞等待结果。
+    子类/测试可覆盖本方法, 以在无 Maya 环境下复用协议逻辑(见 udp_e2e_test.py)。
+    """
     op = req.get("op")
     code = req.get("code", "")
     if op in ("python", "mel") and not isinstance(code, _STRING_TYPES):
-        return {"id": req_id, "ok": False, "error": "code must be a string"}, op
-    payload = _run_in_main_thread(op, code, req.get("args"))
-    payload["id"] = req_id
-    return payload, op
+        return {"ok": False, "error": "code must be a string"}
+    return _run_in_main_thread(op, code, req.get("args"))
 
 
-def _handle_connection(conn):
-    peer = conn.getpeername()
-    quiet = False  # 心跳(ping)连接全程静默
-    try:
-        rfile = conn.makefile("rb")
-        first = True
-        while True:
-            line = rfile.readline()
-            if not line:
+def _remember(req_id, payload):
+    """缓存已完成请求的响应, 供重发去重。"""
+    if req_id is None:
+        return
+    _cache[req_id] = payload
+    if len(_cache) > _CACHE_LIMIT:
+        for key in list(_cache.keys()):
+            if key != req_id:
+                del _cache[key]
                 break
-            resp, op = _handle_line(line)
-            if first:
-                first = False
-                quiet = op == "ping"
-                if not quiet:
-                    _log("client connected: %s:%s" % (peer[0], peer[1]))
-            conn.sendall(json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n")
+
+
+def _reply(addr, obj):
+    """把响应回送到请求来源地址; 超限时改写为错误响应。"""
+    sock = _state["server"]
+    if sock is None:
+        return
+    try:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     except Exception:
-        pass
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-        if not quiet:
-            _log("client disconnected: %s:%s" % (peer[0], peer[1]))
+        data = json.dumps(
+            {"id": obj.get("id"), "ok": False, "error": "response is not JSON-serializable"}
+        ).encode("utf-8")
+    if len(data) > MAX_PAYLOAD:
+        data = json.dumps(
+            {
+                "id": obj.get("id"),
+                "ok": False,
+                "error": "response too large: %d bytes exceeds UDP datagram limit %d"
+                % (len(data), MAX_PAYLOAD),
+            }
+        ).encode("utf-8")
+    try:
+        sock.sendto(data, addr)
+    except socket.error:
+        pass  # 对端已不可达, 忽略
 
 
-def _accept_loop(sock):
-    while True:
+def _handle_datagram(data, addr):
+    """处理一个请求 datagram: 解析 -> 去重 -> 执行 -> 回包。"""
+    try:
+        req = json.loads(data.decode("utf-8"))
+    except Exception as e:
+        _reply(addr, {"id": None, "ok": False, "error": "bad request: %s" % e})
+        return
+
+    req_id = req.get("id")
+    op = req.get("op")
+
+    # 去重: 客户端会重发同一 id 的请求, 已完成的直接回放缓存结果, 不重复执行。
+    if req_id is not None:
+        cached = _cache.get(req_id)
+        if cached is not None:
+            _reply(addr, cached)
+            return
+
+    payload = _dispatch(req)
+    payload["id"] = req_id
+    if op != "ping":
+        # 心跳(ping)全程静默, 仅记录真实请求
+        _log("request op=%s id=%s from %s:%s" % (op, req_id, addr[0], addr[1]))
+    _remember(req_id, payload)
+    _reply(addr, payload)
+
+
+def _recv_loop(sock):
+    # 短暂超时以便周期性检查停止标志。
+    try:
+        sock.settimeout(0.5)
+    except socket.error:
+        return
+    while _state["running"]:
         try:
-            conn, _addr = sock.accept()
+            data, addr = sock.recvfrom(65536)
+        except socket.timeout:
+            continue
         except socket.error:
             break  # socket 已被 stop() 关闭
-        thread = threading.Thread(target=_handle_connection, args=(conn,), name="maya-mcp-conn")
-        thread.daemon = True
-        thread.start()
+        _handle_datagram(data, addr)
 
 
 def _maya_version():
@@ -258,6 +306,14 @@ def _maya_version():
         return str(cmds.about(version=True))
     except Exception:
         return "unknown"
+
+
+def bound_address():
+    """返回当前监听地址 (host, port); 未运行时返回 None。"""
+    sock = _state["server"]
+    if sock is None:
+        return None
+    return sock.getsockname()[:2]
 
 
 def start(port=None, host=None, force=False):
@@ -280,12 +336,11 @@ def start(port=None, host=None, force=False):
         if host is None:
             host = os.environ.get("MAYA_MCP_HOST") or DEFAULT_HOST
         _log("init: maya=%s python=%s" % (_maya_version(), sys.version.split()[0]))
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            # Windows: 禁止第二个 socket(即使带 SO_REUSEADDR)抢绑同端口, 避免双 listener 并存
+            # Windows: UDP 默认允许重复绑定同端口, 用 SO_EXCLUSIVEADDRUSE 禁止双 listener
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         else:
-            # POSIX: 允许重启时立即越过 TIME_WAIT 重新绑定
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((host, port))
@@ -295,25 +350,31 @@ def start(port=None, host=None, force=False):
             raise RuntimeError(
                 "cannot bind %s:%s (%s). Port may be in use, try: start(port=xxxx)" % (host, port, e)
             )
-        sock.listen(8)
         _state["server"] = sock
-        thread = threading.Thread(
-            target=_accept_loop, args=(sock,), name="maya-mcp-listener"
-        )
+        _state["running"] = True
+        thread = threading.Thread(target=_recv_loop, args=(sock,), name="maya-mcp-listener")
         thread.daemon = True
+        _state["thread"] = thread
         thread.start()
-        _log("init: success - listening on %s:%s (ops: ping / python / mel)" % (host, port))
+        _log("init: success - listening on %s:%s (udp, ops: ping / python / mel)"
+             % sock.getsockname()[:2])
 
 
 def stop():
     with _state["lock"]:
         sock = _state["server"]
+        thread = _state["thread"]
         _state["server"] = None
+        _state["thread"] = None
+        _state["running"] = False
     if sock is not None:
         try:
             sock.close()
         except Exception:
             pass
+    if thread is not None:
+        thread.join(timeout=2)
+    if sock is not None:
         _log("stopped")
 
 

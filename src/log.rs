@@ -22,10 +22,10 @@ struct Logger {
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 fn resolve_path() -> PathBuf {
-    if let Ok(p) = std::env::var("MAYA_MCP_LOG_FILE") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("MAYA_MCP_LOG_FILE")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
     }
     let dir = std::env::var("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("maya_mcp"))
@@ -73,7 +73,11 @@ pub fn init() {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok();
     let _ = LOGGER.set(Logger {
         file: Mutex::new(file),
         path,
@@ -92,19 +96,22 @@ fn rotate_if_needed(logger: &Logger, line_len: u64) {
     let old = logger.path.with_extension("log.old");
     let _ = std::fs::remove_file(&old);
     let _ = std::fs::rename(&logger.path, &old);
-    *logger.file.lock().unwrap() =
-        OpenOptions::new().create(true).append(true).open(&logger.path).ok();
+    *logger.file.lock().unwrap() = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&logger.path)
+        .ok();
 }
 
 pub fn write(level: &str, msg: &str) {
     let Some(logger) = LOGGER.get() else { return };
     let line = format!("[{}] [{}] {}\n", timestamp(8), level, msg);
     let mut guard = logger.file.lock().unwrap();
-    if let Some(f) = guard.as_mut() {
-        if f.write_all(line.as_bytes()).and_then(|_| f.flush()).is_ok() {
-            drop(guard);
-            rotate_if_needed(logger, line.len() as u64);
-        }
+    if let Some(f) = guard.as_mut()
+        && f.write_all(line.as_bytes()).and_then(|_| f.flush()).is_ok()
+    {
+        drop(guard);
+        rotate_if_needed(logger, line.len() as u64);
     }
 }
 

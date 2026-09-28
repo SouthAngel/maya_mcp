@@ -1,6 +1,6 @@
 //! Maya Listener 状态监控：后台周期探测 + 实时状态探测。
 //!
-//! - `spawn_monitor`：后台任务按固定间隔对 listener 做 connect+ping 探测，
+//! - `spawn_monitor`：后台任务按固定间隔对 listener 做 ping 探测（UDP），
 //!   结果样本（成功/延迟/错误）写入环形历史队列。
 //! - `probe_once`：单次实时探测，返回 (延迟 ms, Maya 版本串) 或错误文本。
 //!
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::maya::MayaClient;
 use crate::log_error;
+use crate::maya::MayaClient;
 
 /// 历史样本保留数量
 pub const HISTORY_SIZE: usize = 10;
@@ -52,7 +52,7 @@ pub fn probe_timeout() -> Duration {
     Duration::from_secs(read_env_u64("MAYA_MCP_PROBE_TIMEOUT_SECS", 5))
 }
 
-/// 单次实时探测：connect + ping，测量往返延迟。
+/// 单次实时探测：发送 UDP ping 并测量往返延迟；无响应即视为不可用。
 pub async fn probe_once(client: &MayaClient) -> Result<(u128, String), String> {
     let start = Instant::now();
     let resp = client
