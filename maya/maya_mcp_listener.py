@@ -21,12 +21,14 @@
     )
 
 协议: 一个 datagram 承载一个 JSON 对象(UTF-8)。
-    请求: {"id": 1, "op": "ping"|"python"|"mel", "code": "...", "args": {...}(可选,仅 python)}
+    请求: {"sid": 123456, "id": 1, "op": "ping"|"python"|"mel", "code": "...", "args": {...}(可选,仅 python)}
     响应: {"id": 1, "ok": true, "result": ..., "stdout": "..."}
           {"id": 1, "ok": false, "error": "...", "traceback": "...", "stdout": "..."}
 
-UDP 客户端会对同一请求重发(丢包/超时),因此本端按 id 做去重: 同一 id 只执行一次,
+UDP 客户端会对同一请求重发(丢包/超时),因此本端按 (sid, id) 做去重: 同一请求只执行一次,
 重复到达的请求直接回放缓存结果,避免脚本被重复执行。
+sid 为客户端进程级会话 id: id 只在单进程内唯一, 多实例或客户端重启后会重复,
+仅用 id 作键会误命中其它会话的旧响应(响应串位),故必须与 sid 组合。
 
 python 执行命名空间已预置: cmds、mel、om2,以及请求参数 __mcp_args__ (dict)。
 多语句支持: 最后一条"表达式语句"的值会作为 result 返回。
@@ -85,7 +87,7 @@ _CACHE_LIMIT = 64
 _NO_RESULT = object()
 # RLock: start(force=True) 在持锁状态下会调用 stop(), 非重入 Lock 会自死锁
 _state = {"server": None, "thread": None, "running": False, "lock": threading.RLock()}
-# id -> 响应 payload(不含 addr), 用于重发去重
+# (sid, id) -> 响应 payload(不含 addr), 用于重发去重
 _cache = {}
 
 
@@ -218,15 +220,30 @@ def _dispatch(req):
     return _run_in_main_thread(op, code, req.get("args"))
 
 
-def _remember(req_id, payload):
-    """缓存已完成请求的响应, 供重发去重。"""
-    if req_id is None:
+def _cache_key(req):
+    """构造去重键 (sid, id)。
+
+    非标量 JSON 值(如 list/dict)不可哈希, 直接用作字典键会抛 TypeError,
+    故统一归一为字符串, 保证任何请求都能安全地参与去重。
+    """
+    sid = req.get("sid")
+    rid = req.get("id")
+    if not isinstance(sid, (int, float, _STRING_TYPES, type(None))):
+        sid = str(sid)
+    if not isinstance(rid, (int, float, _STRING_TYPES, type(None))):
+        rid = str(rid)
+    return (sid, rid)
+
+
+def _remember(key, payload):
+    """缓存已完成请求的响应(键为 (sid, id)), 供重发去重。"""
+    if key[1] is None:
         return
-    _cache[req_id] = payload
+    _cache[key] = payload
     if len(_cache) > _CACHE_LIMIT:
-        for key in list(_cache.keys()):
-            if key != req_id:
-                del _cache[key]
+        for other in list(_cache.keys()):
+            if other != key:
+                del _cache[other]
                 break
 
 
@@ -265,11 +282,13 @@ def _handle_datagram(data, addr):
         return
 
     req_id = req.get("id")
+    req_sid = req.get("sid")
     op = req.get("op")
+    key = _cache_key(req)
 
-    # 去重: 客户端会重发同一 id 的请求, 已完成的直接回放缓存结果, 不重复执行。
+    # 去重: 客户端会重发同一 (sid, id) 的请求, 已完成的直接回放缓存结果, 不重复执行。
     if req_id is not None:
-        cached = _cache.get(req_id)
+        cached = _cache.get(key)
         if cached is not None:
             _reply(addr, cached)
             return
@@ -278,8 +297,8 @@ def _handle_datagram(data, addr):
     payload["id"] = req_id
     if op != "ping":
         # 心跳(ping)全程静默, 仅记录真实请求
-        _log("request op=%s id=%s from %s:%s" % (op, req_id, addr[0], addr[1]))
-    _remember(req_id, payload)
+        _log("request op=%s sid=%s id=%s from %s:%s" % (op, req_sid, req_id, addr[0], addr[1]))
+    _remember(key, payload)
     _reply(addr, payload)
 
 
@@ -296,7 +315,11 @@ def _recv_loop(sock):
             continue
         except socket.error:
             break  # socket 已被 stop() 关闭
-        _handle_datagram(data, addr)
+        try:
+            _handle_datagram(data, addr)
+        except Exception:
+            # 单个请求的异常不得终止收包线程, 否则 listener 会静默失效
+            _log("handler error: %s" % traceback.format_exc())
 
 
 def _maya_version():

@@ -8,6 +8,7 @@
 //!
 //! 因为 UDP 无连接，每次调用都重新拨号，避免共享 socket 的乱序收发。
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,21 @@ pub struct MayaClient {
 }
 
 static REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 进程级会话 id。请求 id 只在单个进程内唯一，多实例或重启后会重复；
+/// 监听端的去重缓存以 (sid, id) 为键，避免复用相同 id 时误命中旧响应。
+static SID: OnceLock<u64> = OnceLock::new();
+
+/// 生成进程级会话 id（时间纳秒低位异或 pid，重启后不会重复）。
+fn session_id() -> u64 {
+    *SID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ (std::process::id() as u64).rotate_left(32)
+    })
+}
 
 impl MayaClient {
     pub fn from_env() -> Self {
@@ -112,6 +128,7 @@ impl MayaClient {
 
         let id = REQ_ID.fetch_add(1, Ordering::Relaxed);
         let req = json!({
+            "sid": session_id(),
             "id": id,
             "op": op,
             "code": code,
@@ -267,6 +284,23 @@ mod tests {
         (port, rx)
     }
 
+    /// 捕获型 server：回 `ok` 应答并把收到的请求经 channel 上报。
+    fn spawn_capturing_maya() -> (u16, mpsc::Receiver<Value>) {
+        let server = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            while let Ok((n, peer)) = server.recv_from(&mut buf) {
+                let req: Value = serde_json::from_slice(&buf[..n]).unwrap();
+                let _ = tx.send(req.clone());
+                let resp = json!({"id": req["id"], "ok": true, "result": "ok"});
+                let _ = server.send_to(&serde_json::to_vec(&resp).unwrap(), peer);
+            }
+        });
+        (port, rx)
+    }
+
     #[tokio::test]
     async fn call_returns_maya_result() {
         let port = spawn_mock_maya(
@@ -277,6 +311,37 @@ mod tests {
             .await
             .expect("call 应成功");
         assert_eq!(resp["result"], "pong (Maya 2024)");
+    }
+
+    #[tokio::test]
+    async fn call_carries_stable_sid_and_increasing_id() {
+        let (port, rx) = spawn_capturing_maya();
+        let client = test_client(port);
+        client
+            .call("ping", "", json!({}))
+            .await
+            .expect("首次调用应成功");
+        client
+            .call("python", "1 + 1", json!({}))
+            .await
+            .expect("二次调用应成功");
+
+        let first = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("应收到首个请求");
+        let second = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("应收到第二个请求");
+        let sid = first["sid"].as_u64().expect("请求必须携带 sid");
+        assert_eq!(
+            sid,
+            second["sid"].as_u64().unwrap(),
+            "同一进程内 sid 应稳定"
+        );
+        assert_eq!(sid, session_id(), "应与 session_id() 一致");
+        let id1 = first["id"].as_u64().unwrap();
+        let id2 = second["id"].as_u64().unwrap();
+        assert!(id2 > id1, "id 应递增，实际 {id1} -> {id2}");
     }
 
     #[tokio::test]

@@ -11,6 +11,8 @@
    - 脚本 stdout 经 UDP 回传并由 MCP 工具返回;
    - 脚本异常被回传为工具错误;
    - MEL 分支可正常往返。
+4. 直接对 _handle_datagram 验证并发/重启场景下的去重隔离: 同 id 不同 sid 不得互相命中,
+   同 (sid, id) 重发才回放缓存。
 
 用法::
 
@@ -214,11 +216,47 @@ def find_request(recorded, op, code):
     return None
 
 
+def dedup_isolation_check(cases, recorded):
+    """直接调用 _handle_datagram, 验证去重键为 (sid, id) 而非裸 id。
+
+    回归问题: id 只在单个客户端进程内唯一, 多实例或客户端重启后会重复;
+    若仅按 id 去重, 新会话的请求会命中旧会话缓存, 造成响应串位。
+    """
+    replies = []
+    orig_reply = maya_mcp_listener._reply
+    maya_mcp_listener._reply = lambda addr, obj: replies.append(obj)
+
+    def send(sid, rid, code):
+        req = json.dumps({"sid": sid, "id": rid, "op": "python", "code": code})
+        maya_mcp_listener._handle_datagram(req.encode("utf-8"), ("127.0.0.1", 1))
+
+    try:
+        before = len(recorded)
+        send(100, 1, 'print("first")')
+        send(200, 1, 'print("second")')  # 同 id 不同 sid: 必须重新执行
+        send(100, 1, 'print("first")')  # 同 (sid, id): 命中缓存, 不重复执行
+        executed = len(recorded) - before
+        cases.check("same id with new sid is not cross-hit", executed == 2,
+                    "executed=%d (expect 2)" % executed)
+        cases.check("same (sid, id) replays cache without re-executing", len(replies) == 3,
+                    "replies=%d (expect 3)" % len(replies))
+        if len(replies) == 3:
+            cases.check("replies are not shuffled across sessions",
+                        str(replies[0].get("stdout", "")).strip() == "first"
+                        and str(replies[1].get("stdout", "")).strip() == "second",
+                        "stdout=%r" % [r.get("stdout") for r in replies])
+    finally:
+        maya_mcp_listener._reply = orig_reply
+
+
 # ----------------------------------------------------------------------
 # 主流程
 # ----------------------------------------------------------------------
 def run(bin_path, verbose):
     recorded = install_headless_dispatch()
+    cases = Cases()
+    # 先跑不依赖二进制的协议层回归(去重隔离)。
+    dedup_isolation_check(cases, recorded)
     if maya_mcp_listener.bound_address() is None:
         maya_mcp_listener.start(port=0, host="127.0.0.1")
     port = maya_mcp_listener.bound_address()[1]
@@ -235,7 +273,6 @@ def run(bin_path, verbose):
     })
 
     client = McpStdioClient([bin_path], env=env, verbose=verbose)
-    cases = Cases()
 
     try:
         info = client.initialize()
