@@ -24,6 +24,9 @@ __pycache__/
 # Maya 命令参考原始数据（本地解压使用，入库的是 cmds_doc.zip，走 Git LFS）
 /cmds_doc/
 
+# 过程文件夹（设计记录等过程产物，不入库）
+/process/
+
 # 系统
 Thumbs.db
 .DS_Store

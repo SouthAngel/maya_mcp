@@ -258,6 +258,42 @@ impl MayaMcp {
         run_tool("python", &args.code, json!({}), render_python_result).await
     }
 
+    /// 获取 Maya 命令参考文档目录
+    #[tool(
+        description = "查询 Maya 命令用法/flag/示例时调用，返回 Maya 2018 命令参考文档目录路径，\
+         按返回的文本引导读取文件。无需 Maya 在线。"
+    )]
+    async fn get_doc(&self) -> Result<CallToolResult, McpError> {
+        let result = match tokio::task::spawn_blocking(crate::doc::get_doc).await {
+            Ok(r) => r,
+            Err(e) => Err(format!("doc extraction task failed: {e}")),
+        };
+        match result {
+            Ok(loc) => {
+                log_info!(
+                    "tool=get_doc path={} from_cache={}",
+                    loc.path.display(),
+                    loc.from_cache
+                );
+                let v = json!({
+                    "path": loc.path,
+                    "from_cache": loc.from_cache,
+                    "source_zip": loc.source_zip,
+                    "message": crate::doc::doc_message(&loc.path),
+                });
+                Ok(CallToolResult::success(vec![ContentBlock::text(truncate(
+                    value_to_text(&v),
+                ))]))
+            }
+            Err(e) => {
+                log_error!("tool=get_doc failed: {}", e);
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    json!({ "error": e }).to_string(),
+                )]))
+            }
+        }
+    }
+
     /// 在 Maya 中执行 MEL 代码
     #[tool(
         description = "在已打开的 Maya 的主线程中执行 MEL 脚本并返回结果（MEL 的返回值是字符串）。\
@@ -280,7 +316,7 @@ impl MayaMcp {
 #[tool_handler(
     router = self.tool_router,
     name = "maya-mcp",
-        version = "0.1.13",
+        version = "0.1.26",
     instructions = "该服务连接到一个已打开的 Maya 实例（通过 Maya 内运行的 listener 脚本），\
         可在其中执行 Python / MEL 代码。eval_python 的命名空间已预置 cmds/mel/om2。\
         若连接失败，请提示用户在 Maya 中执行: p = r\"<路径>/maya/maya_mcp_listener.py\"; \

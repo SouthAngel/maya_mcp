@@ -11,7 +11,9 @@
 //! - `MAYA_MCP_PROBE_SECS`：后台监控间隔秒数，默认 30
 //! - `MAYA_MCP_PROBE_TIMEOUT_SECS`：单次探测超时秒数，默认 5
 //! - `MAYA_MCP_LOG_FILE`：日志文件路径，默认 %LOCALAPPDATA%\maya_mcp\maya_mcp.log
+//! - `MAYA_MCP_DOC_ZIP`：cmds_doc.zip 路径，默认 exe 所在目录的上一级
 
+mod doc;
 mod log;
 mod maya;
 mod status;
