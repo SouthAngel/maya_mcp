@@ -1,6 +1,12 @@
 # Rust
 /target/
 
+# 版本化编译产物
+/dist/
+
+# 最终发布产物
+/publish/
+
 # Python
 __pycache__/
 *.py[cod]
@@ -11,6 +17,9 @@ __pycache__/
 # 编辑器
 .vscode/
 .idea/
+
+# Agent 本地记忆（会话产物，非项目源码）
+.workbuddy/
 
 # 系统
 Thumbs.db

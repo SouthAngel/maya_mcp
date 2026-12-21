@@ -33,7 +33,7 @@ fn resolve_path() -> PathBuf {
     dir.join("maya_mcp.log")
 }
 
-/// UTC 时间戳加固定小时偏移（本地化显示用）
+/// 取当前 Unix 秒加固定小时偏移（调用方传 8，即固定按 UTC+8 显示，不做时区探测）
 fn timestamp(offset_hours: i64) -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -78,41 +78,46 @@ pub fn init() {
         .append(true)
         .open(&path)
         .ok();
+    // 用已有文件长度起算: written 的语义是"当前日志文件已写入的字节数",
+    // 每次启动清零会让 5MB 上限跨重启失效(文件能涨到上限之上才轮转)。
+    let existing = file
+        .as_ref()
+        .and_then(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let _ = LOGGER.set(Logger {
         file: Mutex::new(file),
         path,
-        written: Mutex::new(0),
+        written: Mutex::new(existing),
     });
-}
-
-fn rotate_if_needed(logger: &Logger, line_len: u64) {
-    let mut written = logger.written.lock().unwrap();
-    *written += line_len;
-    if *written <= MAX_BYTES {
-        return;
-    }
-    *written = 0;
-    *logger.file.lock().unwrap() = None; // 先关闭
-    let old = logger.path.with_extension("log.old");
-    let _ = std::fs::remove_file(&old);
-    let _ = std::fs::rename(&logger.path, &old);
-    *logger.file.lock().unwrap() = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&logger.path)
-        .ok();
 }
 
 pub fn write(level: &str, msg: &str) {
     let Some(logger) = LOGGER.get() else { return };
     let line = format!("[{}] [{}] {}\n", timestamp(8), level, msg);
-    let mut guard = logger.file.lock().unwrap();
-    if let Some(f) = guard.as_mut()
-        && f.write_all(line.as_bytes()).and_then(|_| f.flush()).is_ok()
-    {
-        drop(guard);
-        rotate_if_needed(logger, line.len() as u64);
+    // 写入与轮转必须在**同一把锁**内完成: 若先放锁再轮转, 并发写会落在 file=None 与
+    // reopen 之间(该行被静默丢弃), 且其字节数记进了已 rename 的旧文件却计入新文件的
+    // written, 造成提前轮转。锁用 into_inner 兜中毒: 日志器不该因一次 panic 而整体失效。
+    let mut guard = logger.file.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(f) = guard.as_mut() else { return };
+    if f.write_all(line.as_bytes()).and_then(|_| f.flush()).is_err() {
+        return;
     }
+    let mut written = logger.written.lock().unwrap_or_else(|e| e.into_inner());
+    *written += line.len() as u64;
+    if *written <= MAX_BYTES {
+        return;
+    }
+    *written = 0;
+    *guard = None; // 先关闭句柄再 rename
+    let old = logger.path.with_extension("log.old");
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::rename(&logger.path, &old);
+    *guard = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&logger.path)
+        .ok();
 }
 
 #[macro_export]

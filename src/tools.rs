@@ -1,4 +1,4 @@
-//! MCP 工具定义：eval 与常用场景查询。
+//! MCP 工具定义：eval 与连接状态查询。
 
 use std::time::Duration;
 
@@ -61,41 +61,33 @@ async fn run_tool(
 ) -> Result<CallToolResult, McpError> {
     let started = std::time::Instant::now();
     let client = MayaClient::from_env();
-    let result = match client.call(op, code, args).await {
-        Ok(resp) => Ok(CallToolResult::success(vec![ContentBlock::text(truncate(
-            render(&resp),
-        ))])),
-        Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(truncate(
-            e.to_string(),
-        ))])),
-    };
-    match &result {
-        Ok(r) => log_info!(
-            "op={} code_len={} ok={} {}ms",
-            op,
-            code.len(),
-            !r.is_error.unwrap_or(false),
-            started.elapsed().as_millis()
-        ),
-        Err(e) => log_error!("op={} code_len={} failed: {}", op, code.len(), e),
+    // 脚本错误是"工具结果里的错误"(isError=true), 不是 MCP 协议错误, 所以两个分支
+    // 都返回 Ok —— 原先外面再 match 一次 result 的 Err 分支永远不可达(死代码)。
+    match client.call(op, code, args).await {
+        Ok(resp) => {
+            log_info!(
+                "op={} code_len={} ok=true {}ms",
+                op,
+                code.len(),
+                started.elapsed().as_millis()
+            );
+            Ok(CallToolResult::success(vec![ContentBlock::text(truncate(
+                render(&resp),
+            ))]))
+        }
+        Err(e) => {
+            log_error!("op={} code_len={} failed: {}", op, code.len(), e);
+            Ok(CallToolResult::error(vec![ContentBlock::text(truncate(
+                e.to_string(),
+            ))]))
+        }
     }
-    result
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CodeArgs {
     /// 要执行的代码
     pub code: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ListNodesArgs {
-    /// 可选，按节点类型过滤（cmds.ls 的 type 参数），如 "mesh"、"joint"、"nurbsCurve"、"transform"
-    #[serde(default)]
-    pub type_filter: Option<String>,
-    /// 最多返回的节点数，默认 200
-    #[serde(default)]
-    pub limit: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,7 +202,7 @@ impl MayaMcp {
             format!("端点: {}:{}", client.host, client.port),
             format!(
                 "探测: UDP+ping | 超时 {}s | 监控间隔 {}s",
-                status::probe_timeout().as_secs(),
+                probe_client.timeout.as_secs(),
                 self.probe_interval.as_secs()
             ),
             format!("本次探测: {}", probe_line),
@@ -256,7 +248,9 @@ impl MayaMcp {
     #[tool(description = "在已打开的 Maya 的主线程中执行 Python 代码并返回结果。\
          支持多条语句，最后一条\"表达式语句\"的值会作为 result 返回；print 输出会作为 stdout 返回。\
          命名空间已预置：cmds (maya.cmds)、mel (maya.mel)、om2 (maya.api.OpenMaya)。\
-         执行报错时会返回完整的错误信息，可据此修正代码后重试。")]
+         执行报错时会返回完整的错误信息，可据此修正代码后重试。\
+         注意：超时 ≠ 取消——客户端超时只是放弃等待，Maya 中的脚本仍会继续执行完毕；\
+         超时后不要盲目重试有副作用的代码（可能执行两遍），长任务应调大超时参数。")]
     async fn eval_python(
         &self,
         Parameters(args): Parameters<CodeArgs>,
@@ -267,85 +261,14 @@ impl MayaMcp {
     /// 在 Maya 中执行 MEL 代码
     #[tool(
         description = "在已打开的 Maya 的主线程中执行 MEL 脚本并返回结果（MEL 的返回值是字符串）。\
-         执行报错时会返回 MEL 错误信息。"
+         执行报错时会返回 MEL 错误信息。\
+         注意：超时 ≠ 取消，超时后 Maya 中的脚本仍会执行完毕，勿盲目重试有副作用的代码。"
     )]
     async fn eval_mel(
         &self,
         Parameters(args): Parameters<CodeArgs>,
     ) -> Result<CallToolResult, McpError> {
         run_tool("mel", &args.code, json!({}), |resp| {
-            resp.get("result")
-                .map(value_to_text)
-                .unwrap_or_else(|| "执行成功".into())
-        })
-        .await
-    }
-
-    /// 列出场景节点
-    #[tool(
-        description = "列出当前 Maya 场景中的节点（长名）。可用 type_filter 按类型过滤，\
-         limit 限制返回数量（默认 200）。返回 total/shown/nodes/truncated。"
-    )]
-    async fn list_scene_nodes(
-        &self,
-        Parameters(args): Parameters<ListNodesArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let limit = args.limit.unwrap_or(200).min(5000);
-        let code = r#"import maya.cmds as cmds
-__tf = __mcp_args__.get("type_filter") or None
-__limit = __mcp_args__.get("limit") or 200
-__nodes = cmds.ls(type=__tf, long=True) if __tf else cmds.ls(long=True)
-{"total": len(__nodes), "shown": min(len(__nodes), __limit), "nodes": __nodes[:__limit], "truncated": len(__nodes) > __limit}"#;
-        run_tool(
-            "python",
-            code,
-            json!({"type_filter": args.type_filter, "limit": limit}),
-            |resp| {
-                resp.get("result")
-                    .map(value_to_text)
-                    .unwrap_or_else(|| "执行成功".into())
-            },
-        )
-        .await
-    }
-
-    /// 获取当前选中对象
-    #[tool(description = "获取 Maya 当前选中的对象列表（长名 + 节点类型）。")]
-    async fn get_selected(&self) -> Result<CallToolResult, McpError> {
-        let code = r#"import maya.cmds as cmds
-[{"name": n, "type": cmds.nodeType(n)} for n in cmds.ls(selection=True, long=True)]"#;
-        run_tool("python", code, json!({}), |resp| {
-            let r = resp.get("result").unwrap_or(&Value::Null);
-            if r.as_array().is_some_and(|a| a.is_empty()) {
-                return "当前没有选中对象".to_string();
-            }
-            value_to_text(r)
-        })
-        .await
-    }
-
-    /// 获取场景概要信息
-    #[tool(
-        description = "获取 Maya 场景概要：文件路径、是否修改、单位、上轴向、帧范围、当前帧、渲染器、按类型的节点计数。"
-    )]
-    async fn get_scene_info(&self) -> Result<CallToolResult, McpError> {
-        let code = r#"import maya.cmds as cmds
-__counts = {}
-for __n in cmds.ls():
-    __t = cmds.nodeType(__n)
-    __counts[__t] = __counts.get(__t, 0) + 1
-{"file": cmds.file(query=True, sceneName=True) or None,
- "modified": cmds.file(query=True, modified=True),
- "up_axis": cmds.upAxis(query=True, axis=True),
- "linear_unit": cmds.currentUnit(query=True, linear=True),
- "angular_unit": cmds.currentUnit(query=True, angle=True),
- "time_unit": cmds.currentUnit(query=True, time=True),
- "current_frame": cmds.currentTime(query=True),
- "playback_range": [cmds.playbackOptions(query=True, minTime=True), cmds.playbackOptions(query=True, maxTime=True)],
- "animation_range": [cmds.playbackOptions(query=True, animationStartTime=True), cmds.playbackOptions(query=True, animationEndTime=True)],
- "renderer": cmds.getAttr("defaultRenderGlobals.currentRenderer"),
- "node_count_by_type": dict(sorted(__counts.items(), key=lambda kv: -kv[1])[:20])}"#;
-        run_tool("python", code, json!({}), |resp| {
             resp.get("result")
                 .map(value_to_text)
                 .unwrap_or_else(|| "执行成功".into())

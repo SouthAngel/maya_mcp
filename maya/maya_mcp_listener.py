@@ -33,14 +33,23 @@ sid 为客户端进程级会话 id: id 只在单进程内唯一, 多实例或客
 python 执行命名空间已预置: cmds、mel、om2,以及请求参数 __mcp_args__ (dict)。
 多语句支持: 最后一条"表达式语句"的值会作为 result 返回。
 注意: print/log/异常/协议错误消息一律使用英文(规避 Py2 终端编码问题)。
+
+字节串归一: 响应里的字节串(stdout、error、traceback、result 内部、dict 键)在序列化前
+统一按 utf-8 -> 系统区域编码 -> gbk 试探解码。Py2 下非 ASCII 字节串若不归一, 会一路
+走到 json 编码才抛 UnicodeDecodeError, 把整个响应退化成 "response is not JSON-serializable"。
+派发模式: GUI 用 maya.utils.executeInMainThreadWithResult 回主线程执行;
+batch/standalone 没有 idle 循环(派发出的回调永不执行、调用方会永久阻塞), 改用就地执行。
 """
 
+import __future__  # 取 from __future__ import 的 compiler_flag(见 _run_python)
 import ast
+import errno
 import json
 import os
 import socket
 import sys
 import threading
+import time
 import traceback
 
 try:
@@ -77,8 +86,19 @@ try:
 except NameError:
     _STRING_TYPES = str  # Py3
 
+if sys.version_info[0] >= 3:
+    _BYTE_TYPES = (bytes,)
+else:
+    # Py2 的 str 同时是 basestring 与字节串。字节串必须**先于** _STRING_TYPES 处理:
+    # 否则像 u"中文".encode("gbk") 这种非 ASCII 字节串会被当成普通字符串原样放行,
+    # 直到 json 编码阶段才抛 UnicodeDecodeError, 整个响应作废(见 _decode_bytes)。
+    _BYTE_TYPES = (str,)
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5055
+# NaN / ±Infinity 的哨兵: 它们不是合法 JSON, 处理见 _jsonable
+_INF = float("inf")
+_NEG_INF = float("-inf")
 # 单个 UDP datagram 的载荷上限(与 Rust 端一致),超出时回错误而非发送残缺响应
 MAX_PAYLOAD = 60000
 # 已完成请求的响应缓存上限,用于对重发请求去重
@@ -89,33 +109,141 @@ _NO_RESULT = object()
 _state = {"server": None, "thread": None, "running": False, "lock": threading.RLock()}
 # (sid, id) -> 响应 payload(不含 addr), 用于重发去重
 _cache = {}
+# _cache 的键插入顺序(淘汰用): Py2 的 dict 无序, 靠它保证淘汰的是**最旧**的键
+_cache_order = []
+# batch/standalone 判定缓存: -1 未探测, 0 否, 1 是。只在 start()(主线程)里探测一次,
+# 避免收包线程反复调用 Maya 命令; 语义见 _batch_mode()。
+_batch_flag = {"value": -1}
 
 
 def _log(msg):
-    print("[maya-mcp] %s" % msg)
+    # 日志绝不能反过来把收包线程干掉: _recv_loop 的 except 分支里也会调它,
+    # 一旦 print 抛错(Maya 关闭输出窗口、Py2 终端编码问题等), 收包线程会静默退出。
+    try:
+        print("[maya-mcp] %s" % msg)
+    except Exception:
+        pass
+
+
+# WSAECONNRESET 日志限流窗口(秒)。开文件/长任务期间 Maya 主线程被占用, 每个因超时
+# 离开的客户端(ping 5s、check_connection 5s)都会在 listener socket 上埋一颗 pending
+# reset, 逐条打印会刷屏, 且该日志只是"已识别并继续监听"的内部证据, 无需用户处理。
+_RESET_LOG_WINDOW = 60.0
+_reset_log = {"last": 0.0, "suppressed": 0}
+
+
+def _log_client_reset():
+    """限流打印 WSAECONNRESET: 每窗口最多一条, 附本窗口内被抑制的条数。"""
+    now = time.time()
+    if now - _reset_log["last"] < _RESET_LOG_WINDOW:
+        _reset_log["suppressed"] += 1
+        return
+    extra = ""
+    if _reset_log["suppressed"]:
+        extra = " (%d similar messages suppressed)" % _reset_log["suppressed"]
+    _reset_log["last"] = now
+    _reset_log["suppressed"] = 0
+    _log("recvfrom got WSAECONNRESET (a client timed out and left); keep listening" + extra)
+
+
+def _decode_encodings():
+    """字节串解码的候选编码(按序试探)。
+
+    utf-8 优先(JSON / 现代工具链), 然后是系统区域编码(中文 Windows 为 cp936),
+    最后补一个 gbk 兜底 —— 它只在 locale 不是 GB 系编码(如 POSIX / LANG=C 启动的
+    Maya)而数据又是 GBK 时才真正生效。
+    """
+    cands = ["utf-8"]
+    try:
+        import locale
+        pref = locale.getpreferredencoding()
+        if pref:
+            cands.append(pref)
+    except Exception:
+        pass
+    cands.append("gbk")
+    out = []
+    for name in cands:
+        if name.lower() not in [e.lower() for e in out]:
+            out.append(name)
+    return tuple(out)
+
+
+_DECODE_ENCODINGS = _decode_encodings()
+
+
+def _decode_bytes(b):
+    """字节串 -> unicode。
+
+    Py2 下 Maya 的 print 输出、异常信息、mel 返回值经常是**非 UTF-8 字节串**
+    (中文 Windows 为 GBK)。若不在这里归一, 它们会一路走到
+    json.dumps(...).encode("utf-8") 才抛 UnicodeDecodeError, 被 _reply 兜成
+    "response is not JSON-serializable", 用户丢掉全部输出。
+    """
+    for enc in _DECODE_ENCODINGS:
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return b.decode("utf-8", "replace")
+
+
+def _repr_text(obj, limit=5000):
+    """repr 兜底文本。
+
+    Py2 下 repr() 可能返回含非 ASCII 的字节串(自定义 __repr__ 直接返回 GBK 字符串时),
+    必须归一 —— 它嵌在 result 内部会绕过 _as_text_fields, 到 _reply 编码时把整条响应作废。
+    """
+    r = repr(obj)
+    if isinstance(r, _BYTE_TYPES):
+        r = _decode_bytes(r)
+    if len(r) > limit:
+        r = r[:limit] + "...[truncated]"
+    return r
+
+
+def _key_text(k):
+    """dict 键的文本化。
+
+    Py2 下 str(u"中文") 会抛 UnicodeEncodeError(隐式 ascii 编码), 所以键也要走
+    _decode_bytes 或原样保留, 只有非字符串键才交给 str()。
+    """
+    if isinstance(k, _BYTE_TYPES):
+        return _decode_bytes(k)
+    if isinstance(k, _STRING_TYPES):
+        return k
+    s = str(k)
+    return _decode_bytes(s) if isinstance(s, _BYTE_TYPES) else s
 
 
 def _jsonable(obj, _depth=0):
     """把任意对象转换为可 JSON 序列化的结构;无法转换时退化为 repr。"""
     if _depth > 8:
-        return repr(obj)
-    if obj is None or isinstance(obj, (bool, int, float, _STRING_TYPES)):
+        return _repr_text(obj)
+    if isinstance(obj, _BYTE_TYPES):
+        # 必须先于 _STRING_TYPES 判断: Py2 的 str 两边都算, 字节串要在这里归一。
+        return _decode_bytes(obj)
+    if isinstance(obj, float):
+        # NaN / ±Infinity 不是合法 JSON。原样输出会让 Rust 端 serde_json 解析失败,
+        # 整条响应被当成"非应答数据报"丢弃, 用户只看到超时;转成字符串更有用。
+        if obj != obj or obj == _INF or obj == _NEG_INF:
+            return repr(obj)
+        return obj
+    if obj is None or isinstance(obj, (bool, int, _STRING_TYPES)):
         return obj
     try:
-        json.dumps(obj)
+        # 用 _reply 最终会执行的那一步做探测: Py2 下 json.dumps 对非 ASCII 字节串
+        # 不报错但返回字节串, 紧跟的 .encode("utf-8") 才失败, 所以探测要把编码也做掉;
+        # allow_nan=False 让嵌套的 NaN/Inf 同样通不过, 落到递归/ repr 兜底。
+        json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
         return obj
     except Exception:
         pass
     if isinstance(obj, dict):
-        return dict((str(k), _jsonable(v, _depth + 1)) for k, v in list(obj.items())[:500])
+        return dict((_key_text(k), _jsonable(v, _depth + 1)) for k, v in list(obj.items())[:500])
     if isinstance(obj, (list, tuple, set)):
         return [_jsonable(v, _depth + 1) for v in list(obj)[:2000]]
-    if isinstance(obj, bytes):
-        return obj.decode("utf-8", "replace")
-    r = repr(obj)
-    if len(r) > 5000:
-        r = r[:5000] + "...[truncated]"
-    return r
+    return _repr_text(obj)
 
 
 def _run_python(code, args):
@@ -142,6 +270,17 @@ def _run_python(code, args):
         "__mcp_args__": args if isinstance(args, dict) else {},
     }
 
+    # 尾表达式会被拆成**独立编译单元**, 不继承源码里的 `from __future__ import`:
+    # 必须显式带上 compiler flags, 否则 Py2 下 `from __future__ import division` 之后的
+    # `1 / 2` 会返回 0 而不是 0.5(实测)。dont_inherit=True: 不继承本模块自身的 future 状态。
+    future_flags = 0
+    for _node in tree.body:
+        if isinstance(_node, ast.ImportFrom) and _node.module == "__future__":
+            for _alias in _node.names:
+                _feature = getattr(__future__, _alias.name, None)
+                if _feature is not None:
+                    future_flags |= _feature.compiler_flag
+
     stdout_io = StringIO()
     try:
         result = _NO_RESULT
@@ -151,7 +290,8 @@ def _run_python(code, args):
                 tree.body = tree.body[:-1]
                 if tree.body:
                     exec(compile(tree, "<maya-mcp>", "exec"), glb)
-                result = eval(compile(ast.Expression(last.value), "<maya-mcp>", "eval"), glb)
+                result = eval(compile(ast.Expression(last.value), "<maya-mcp>", "eval",
+                                      flags=future_flags, dont_inherit=True), glb)
             else:
                 exec(compile(tree, "<maya-mcp>", "exec"), glb)
         payload = {"ok": True, "stdout": stdout_io.getvalue()}
@@ -159,9 +299,16 @@ def _run_python(code, args):
             payload["result"] = _jsonable(result)
         return payload
     except Exception:
+        err = "".join(traceback.format_exception_only(*sys.exc_info()[:2])).strip()
+        if _batch_mode() and "must be passed a boolean argument" in err:
+            # batch 下没有 idle 循环可用, 命令是在收包线程里跑的; 而 Maya 命令要求主线程,
+            # 实测 2018/2024/2025 的 cmds.ls(long=True) 在非主线程都会报这个错。给出出路。
+            err += ("\n[batch/standalone] Maya 命令必须在主线程执行, 非主线程调用会让 bool flag "
+                    "被误解析(如 cmds.ls(long=True))。请改用 GUI Maya, 或换成 MEL 写法"
+                    "(mel.eval(\"ls -long\") 不受影响)。")
         return {
             "ok": False,
-            "error": "".join(traceback.format_exception_only(*sys.exc_info()[:2])).strip(),
+            "error": err,
             "traceback": traceback.format_exc(),
             "stdout": stdout_io.getvalue(),
         }
@@ -177,11 +324,38 @@ def _run_mel(code):
         return {"ok": False, "error": str(e), "traceback": traceback.format_exc()}
 
 
+def _batch_mode():
+    """Maya 是否运行在 batch/standalone 模式(没有 idle 循环)。
+
+    cmds.about 是 Maya 命令, 探测应在主线程完成: start() 会主动触发一次并缓存结果。
+    探测失败**不缓存**(直接返回 False), 免得一次瞬时失败把 batch 会话永久钉死在
+    会阻塞的主线程派发路径上。
+    """
+    if _batch_flag["value"] < 0:
+        try:
+            import maya.cmds as cmds
+
+            _batch_flag["value"] = 1 if cmds.about(batch=True) else 0
+        except Exception:
+            return False
+    return _batch_flag["value"] == 1
+
+
 def _run_in_main_thread(op, code, args):
-    """监听线程调用:把执行调度到 Maya 主线程并阻塞等待结果。"""
+    """监听线程调用:把执行调度到 Maya 主线程并阻塞等待结果。
+
+    例外: batch/standalone 下 Maya 没有 idle 循环, executeInMainThreadWithResult 的
+    回调永远不会被处理, 从收包线程调用它会让整条链路**永久阻塞** —— 表现为 listener
+    启动正常却对所有请求静默超时, 连第一次派发都回不来。那种模式改为在收包线程就地
+    执行; 这是对 Maya 线程规则的务实妥协, 仅限本来就没有 UI/主循环的 batch 场景。
+    """
 
     def _runner():
-        # 永不抛异常,统一返回 payload dict
+        # 尽量不抛异常,统一返回 payload dict。
+        # 注意必须接 **BaseException** 而不是 Exception: 用户脚本里的 sys.exit()/中断
+        # 抛的是 SystemExit/KeyboardInterrupt, 不在 Exception 体系里; 实测一句
+        # sys.exit(3) 会穿透下面所有 except Exception, 把收包线程打死(listener 表面
+        # 还在 running, 此后所有请求永久超时)。这里把它转成普通错误响应。
         try:
             if op == "python":
                 return _run_python(code, args)
@@ -192,9 +366,15 @@ def _run_in_main_thread(op, code, args):
 
                 return {"ok": True, "result": "pong (Maya %s)" % cmds.about(version=True)}
             return {"ok": False, "error": "unknown op: %r" % (op,)}
-        except Exception:
-            return {"ok": False, "error": "internal error", "traceback": traceback.format_exc()}
+        except BaseException:
+            return {
+                "ok": False,
+                "error": "".join(traceback.format_exception_only(*sys.exc_info()[:2])).strip(),
+                "traceback": traceback.format_exc(),
+            }
 
+    if _batch_mode():
+        return _runner()
     try:
         import maya.utils
 
@@ -236,15 +416,34 @@ def _cache_key(req):
 
 
 def _remember(key, payload):
-    """缓存已完成请求的响应(键为 (sid, id)), 供重发去重。"""
+    """缓存已完成请求的响应(键为 (sid, id)), 供重发去重。
+
+    淘汰必须**可预测地淘汰最旧的键**: 随便删一个(原先的写法)可能删掉刚写进去的项,
+    让在途重发 cache miss 而重复执行带副作用的脚本。
+    """
     if key[1] is None:
         return
+    if key not in _cache:
+        _cache_order.append(key)
     _cache[key] = payload
-    if len(_cache) > _CACHE_LIMIT:
-        for other in list(_cache.keys()):
-            if other != key:
-                del _cache[other]
-                break
+    while len(_cache_order) > _CACHE_LIMIT:
+        _cache.pop(_cache_order.pop(0), None)
+
+
+def _as_text_fields(payload):
+    """把响应顶层字段里的字节串归一为 unicode(就地修改, 幂等)。
+
+    result 已由 _jsonable 处理, 但 stdout / error / traceback 是直接塞进 payload 的
+    (Py2 下是字节串), 必须在序列化前归一, 否则整个响应会退化成
+    "response is not JSON-serializable"。处理的是缓存里的同一个 dict, 重复调用无副作用。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    for k in list(payload.keys()):
+        v = payload[k]
+        if isinstance(v, _BYTE_TYPES):
+            payload[k] = _decode_bytes(v)
+    return payload
 
 
 def _reply(addr, obj):
@@ -252,8 +451,11 @@ def _reply(addr, obj):
     sock = _state["server"]
     if sock is None:
         return
+    obj = _as_text_fields(obj)
     try:
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # allow_nan=False: 宁可在这里抛错走下面的降级分支, 也不要发出 NaN/Infinity
+        # 这种非法 JSON(Rust 端解析失败会静默丢弃整条响应)。
+        data = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except Exception:
         data = json.dumps(
             {"id": obj.get("id"), "ok": False, "error": "response is not JSON-serializable"}
@@ -279,6 +481,12 @@ def _handle_datagram(data, addr):
         req = json.loads(data.decode("utf-8"))
     except Exception as e:
         _reply(addr, {"id": None, "ok": False, "error": "bad request: %s" % e})
+        return
+    if not isinstance(req, dict):
+        # 合法 JSON 但不是对象(如 5 / [] / "x"): 后面 req.get 会抛 AttributeError,
+        # 被 _recv_loop 吞成一条日志后不回包, 调用方只能等满超时 —— 必须显式回错。
+        _reply(addr, {"id": None, "ok": False,
+                      "error": "bad request: top-level JSON must be an object"})
         return
 
     req_id = req.get("id")
@@ -313,12 +521,23 @@ def _recv_loop(sock):
             data, addr = sock.recvfrom(65536)
         except socket.timeout:
             continue
-        except socket.error:
+        except socket.error as e:
+            # Windows 专属陷阱(实测): 应答发向已超时离开的客户端 socket 后, **下一次**
+            # recvfrom 会抛 WSAECONNRESET(10054)。这是"客户端超时离开"的正常副作用,
+            # 绝不能当作"socket 已被 stop() 关闭"而退出循环 —— 否则只要出现过一次
+            # 客户端超时, 监听就永久不可达(压力实验复现)。errno 的取值: Py2 下是
+            # 10054, Py3 下是 ECONNRESET(104)、winerror=10054。
+            err_no = getattr(e, "errno", None)
+            if err_no == errno.ECONNRESET or err_no == 10054 or getattr(e, "winerror", None) == 10054:
+                _log_client_reset()
+                continue
             break  # socket 已被 stop() 关闭
         try:
             _handle_datagram(data, addr)
-        except Exception:
-            # 单个请求的异常不得终止收包线程, 否则 listener 会静默失效
+        except BaseException:
+            # 单个请求的异常不得终止收包线程, 否则 listener 会静默失效。
+            # 同样必须接 BaseException: SystemExit/KeyboardInterrupt 不是 Exception,
+            # _runner 之外任何一处漏网(未来的改动)都会从这里穿透打死整个循环。
             _log("handler error: %s" % traceback.format_exc())
 
 
@@ -337,6 +556,14 @@ def bound_address():
     if sock is None:
         return None
     return sock.getsockname()[:2]
+
+
+def _is_loopback(host):
+    """host 是否指向本机环回(127.x / localhost)。解析失败按非环回处理(宁可多警告)。"""
+    try:
+        return socket.gethostbyname(host).startswith("127.")
+    except Exception:
+        return False
 
 
 def start(port=None, host=None, force=False):
@@ -358,7 +585,21 @@ def start(port=None, host=None, force=False):
                 port = DEFAULT_PORT
         if host is None:
             host = os.environ.get("MAYA_MCP_HOST") or DEFAULT_HOST
-        _log("init: maya=%s python=%s" % (_maya_version(), sys.version.split()[0]))
+        # 在主线程把 batch 判定探测掉并缓存, 收包线程之后不再调用 Maya 命令
+        batch = _batch_mode()
+        _log("init: maya=%s python=%s batch=%s dispatch=%s"
+             % (_maya_version(), sys.version.split()[0], batch,
+                "inline" if batch else "main-thread"))
+        if batch:
+            # 必须让用户知道: batch 下命令跑在收包线程, 而 Maya 要求主线程调用,
+            # 部分命令(cmds.ls 一类的 bool flag)会被误解析, 详见 _run_python 的错误提示。
+            _log("init: WARNING - batch/standalone runs commands off the main thread;"
+                 " some cmds calls with bool flags will fail. Prefer GUI Maya.")
+        if not _is_loopback(host):
+            # 无认证协议: 非环回绑定等于把任意代码执行权暴露给网络, 必须让用户看见
+            _log("init: WARNING - non-loopback bind on %s: any process that can reach"
+                 " this address can execute arbitrary Python/MEL in Maya (no auth)."
+                 " Use 127.0.0.1 unless the network is fully trusted." % host)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             # Windows: UDP 默认允许重复绑定同端口, 用 SO_EXCLUSIVEADDRUSE 禁止双 listener
@@ -414,9 +655,9 @@ def status():
 # batch/standalone 模式 deferred 回调不会触发, 直接启动; 无 Maya 环境同样直接启动
 def _auto_start():
     try:
-        import maya.cmds
         import maya.utils
-        if maya.cmds.about(batch=True):
+
+        if _batch_mode():
             start()
         else:
             maya.utils.executeDeferred(start)

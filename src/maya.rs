@@ -17,6 +17,10 @@ use tokio::net::UdpSocket;
 
 /// 单个 UDP datagram 的载荷上限（留出协议头与安全余量）
 const MAX_PAYLOAD: usize = 60_000;
+/// 默认监听地址（与 maya/maya_mcp_listener.py 的 DEFAULT_HOST 保持一致）
+const DEFAULT_HOST: &str = "127.0.0.1";
+/// 默认监听端口（与 maya/maya_mcp_listener.py 的 DEFAULT_PORT 保持一致）
+const DEFAULT_PORT: u16 = 5055;
 /// 等待 Maya 响应的默认总超时（秒）
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// 首次重发间隔默认值（毫秒）
@@ -76,23 +80,40 @@ fn session_id() -> u64 {
     })
 }
 
+/// 解析 u64 环境变量值：缺失、非法或非正值时回退默认值。
+///
+/// 与 `env_u64` 拆开是为了可测：这里不碰进程环境，单测能安全并行。
+/// 超时、重发间隔这类"必须为正"的配置统一走这里；`MAYA_MCP_RETRIES` 允许 0
+/// （只发一次、不重发），因此单独读取。
+fn parse_env_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+/// 解析端口环境变量值：缺失、非法、非正或超出 u16 时回退默认值。
+///
+/// 必须挡住 >65535：`70000 as u16` 会静默变成 4464，客户端连错端口而 listener 不监听。
+fn parse_env_port(raw: Option<&str>, default: u16) -> u16 {
+    u16::try_from(parse_env_u64(raw, default as u64)).unwrap_or(default)
+}
+
+/// 读取 u64 环境变量（语义见 `parse_env_u64`）。
+pub(crate) fn env_u64(name: &str, default: u64) -> u64 {
+    parse_env_u64(std::env::var(name).ok().as_deref(), default)
+}
+
+/// 读取端口环境变量（语义见 `parse_env_port`）。
+pub(crate) fn env_port(name: &str, default: u16) -> u16 {
+    parse_env_port(std::env::var(name).ok().as_deref(), default)
+}
+
 impl MayaClient {
     pub fn from_env() -> Self {
-        let host = std::env::var("MAYA_MCP_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-        let port = std::env::var("MAYA_MCP_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(5055);
-        let timeout_secs = std::env::var("MAYA_MCP_TIMEOUT_SECS")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_TIMEOUT_SECS);
-        let retransmit_ms = std::env::var("MAYA_MCP_RETRANSMIT_MS")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_RETRANSMIT_MS);
+        let host = std::env::var("MAYA_MCP_HOST").unwrap_or_else(|_| DEFAULT_HOST.into());
+        let port = env_port("MAYA_MCP_PORT", DEFAULT_PORT);
+        let timeout_secs = env_u64("MAYA_MCP_TIMEOUT_SECS", DEFAULT_TIMEOUT_SECS);
+        let retransmit_ms = env_u64("MAYA_MCP_RETRANSMIT_MS", DEFAULT_RETRANSMIT_MS);
         let retries = std::env::var("MAYA_MCP_RETRIES")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -118,7 +139,9 @@ impl MayaClient {
     pub async fn call(&self, op: &str, code: &str, args: Value) -> Result<Value, MayaError> {
         let peer = format!("{}:{}", self.host, self.port);
         // connect 模式下 recv/send 只与 peer 交互，自动忽略其它来源的数据报。
-        let socket = UdpSocket::bind("127.0.0.1:0")
+        // 绑 0.0.0.0:0 而不是 127.0.0.1:0: MAYA_MCP_HOST 允许指向非环回地址, 写死环回会让
+        // 那些 peer 因源地址不匹配而连不上。来源过滤仍由下面的 connect(peer) 负责。
+        let socket = UdpSocket::bind("0.0.0.0:0")
             .await
             .map_err(|e| self.not_listening(format!("绑定本地端口失败: {e}")))?;
         socket
@@ -148,8 +171,9 @@ impl MayaClient {
         let started = Instant::now();
         match tokio::time::timeout(total, self.requester(&socket, &body, id, started)).await {
             Ok(result) => result,
+            // 用实际耗时而非预算值：两者在"重发次数用尽"与"总超时到点"时并不相同。
             Err(_) => Err(MayaError::Timeout {
-                elapsed_ms: total.as_millis() as u64,
+                elapsed_ms: started.elapsed().as_millis() as u64,
                 retries: self.retries,
             }),
         }
@@ -176,17 +200,49 @@ impl MayaClient {
                 .await
                 .map_err(|e| self.not_listening(format!("发送请求失败: {e}")))?;
 
-            match tokio::time::timeout(interval, socket.recv(&mut buf)).await {
+            // 最后一次发送后再无重发机会, 等待窗口要吃满剩余预算 —— 否则
+            // MAYA_MCP_RETRIES=0 会把有效等待压缩成一个重发间隔(默认 1s),
+            // 让本来 2s 就能回来的慢响应被误判成超时。
+            let wait = if remaining == 0 {
+                self.timeout.saturating_sub(started.elapsed())
+            } else {
+                interval
+            };
+            match tokio::time::timeout(wait, socket.recv(&mut buf)).await {
                 Ok(Ok(n)) => {
                     let Some(resp) = parse_response(&buf[..n]) else {
                         continue; // 非应答数据报（回环等），忽略
                     };
                     if resp.get("id").and_then(Value::as_u64) != Some(id) {
+                        // listener 对无法解析的请求回 id=null 的坏请求错误。它永远匹配不到
+                        // 任何在途 id, 按"旧响应"忽略只会烧完重试预算后报 Timeout, 真实
+                        // 错误(请求本身有问题)对调用方不可见 —— 立即暴露并停止重发
+                        // (同样的字节重发只会得到同样的错误)。
+                        if resp.get("id").is_some_and(|v| v.is_null()) {
+                            return Err(MayaError::Protocol(format!(
+                                "listener 拒绝了请求: {}",
+                                resp.get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("bad request")
+                            )));
+                        }
                         continue; // 旧响应，忽略
                     }
                     return interpret(resp);
                 }
-                Ok(Err(e)) => return Err(MayaError::Protocol(format!("接收响应失败: {e}"))),
+                Ok(Err(e)) => {
+                    // Windows 上向没有监听的 UDP 端口发送会回 ICMP 不可达, 下一次 recv
+                    // 立刻拿到 WSAECONNRESET(10054)。若把它当成"协议错误"抛出, 用户就永远
+                    // 看不到 NotListening 里那条"去 Maya Script Editor 跑 listener"的指引
+                    // —— 而"listener 没启动"正是最常见的失败(本机已实测复现)。
+                    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset, NotConnected};
+                    return Err(match e.kind() {
+                        ConnectionReset | ConnectionRefused | NotConnected => {
+                            self.not_listening(format!("对端不可达: {e}"))
+                        }
+                        _ => MayaError::Protocol(format!("接收响应失败: {e}")),
+                    });
+                }
                 Err(_) => {
                     if remaining == 0 {
                         return Err(MayaError::Timeout {
@@ -195,7 +251,11 @@ impl MayaClient {
                         });
                     }
                     remaining -= 1;
-                    interval = (interval * 2).min(self.timeout);
+                    // checked_mul: 初始间隔来自环境变量, 极大值下 *2 会 panic
+                    interval = interval
+                        .checked_mul(2)
+                        .unwrap_or(self.timeout)
+                        .min(self.timeout);
                 }
             }
         }
@@ -233,7 +293,7 @@ fn interpret(resp: Value) -> Result<Value, MayaError> {
             }
             Err(MayaError::Script(msg))
         }
-        None => Err(MayaError::Protocol("响应缺少 ok 字段".into())),
+        None => Err(MayaError::Protocol("响应里 ok 字段不是布尔值".into())),
     }
 }
 
@@ -363,6 +423,27 @@ mod tests {
         assert!(msg.contains("Traceback"), "实际: {msg}");
     }
 
+    /// listener 对解析失败的请求回 id=null 的坏请求错误；客户端必须立即把真实错误
+    /// 暴露出来，而不是按"旧响应"忽略后烧完重试预算只报 Timeout。
+    #[tokio::test]
+    async fn bad_request_reply_surfaces_error_instead_of_timeout() {
+        let port = spawn_mock_maya(|_req| {
+            json!({"id": null, "ok": false, "error": "bad request: invalid json"})
+        });
+        let mut client = test_client(port);
+        client.timeout = Duration::from_secs(2);
+        client.retransmit = Duration::from_millis(100);
+        client.retries = 5;
+        let err = client
+            .call("python", "x", json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MayaError::Protocol(ref m) if m.contains("bad request")),
+            "应立即返回协议错误而不是烧完重试预算，实际: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn call_stops_after_retries_exhausted() {
         let (port, _rx) = spawn_blackhole();
@@ -409,5 +490,42 @@ mod tests {
             matches!(err, MayaError::Protocol(ref m) if m.contains("过大")),
             "实际: {err}"
         );
+    }
+
+    /// retries=0 以前会把有效等待压缩成一个重发间隔（默认 1s），慢响应被误判超时。
+    #[tokio::test]
+    async fn zero_retries_waits_almost_the_whole_budget_and_sends_once() {
+        let (port, rx) = spawn_blackhole();
+        let mut client = test_client(port);
+        client.timeout = Duration::from_secs(3);
+        client.retransmit = Duration::from_millis(100);
+        client.retries = 0;
+        let err = client.call("ping", "", json!({})).await.unwrap_err();
+        assert!(
+            matches!(err, MayaError::Timeout { retries: 0, elapsed_ms } if elapsed_ms >= 2000),
+            "retries=0 应吃满预算而不是只等一个重发间隔，实际: {err}"
+        );
+        let mut sent = 0usize;
+        while rx.recv_timeout(Duration::from_millis(300)).is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, 1, "retries=0 只应发送 1 次，实际 {sent}");
+    }
+
+    /// 纯函数，不改进程环境，测试可并行。
+    #[test]
+    fn env_parsing_falls_back_on_bad_values() {
+        assert_eq!(parse_env_u64(None, 42), 42, "缺失 -> 默认值");
+        assert_eq!(parse_env_u64(Some("abc"), 42), 42, "非法 -> 默认值");
+        assert_eq!(parse_env_u64(Some("0"), 42), 42, "0 -> 默认值");
+        assert_eq!(parse_env_u64(Some("7"), 42), 7);
+        assert_eq!(parse_env_port(None, 5055), 5055);
+        assert_eq!(parse_env_port(Some("6000"), 5055), 6000);
+        assert_eq!(
+            parse_env_port(Some("70000"), 5055),
+            5055,
+            ">65535 必须回退默认值，不能静默截断成 4464"
+        );
+        assert_eq!(parse_env_port(Some("65536"), 5055), 5055);
     }
 }

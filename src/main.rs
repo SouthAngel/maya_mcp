@@ -7,7 +7,9 @@
 //! - `MAYA_MCP_PORT`：Maya listener 端口，默认 5055
 //! - `MAYA_MCP_TIMEOUT_SECS`：等待 Maya 响应的总超时秒数，默认 120
 //! - `MAYA_MCP_RETRANSMIT_MS`：首次重发间隔毫秒数，后续按指数退避翻倍，默认 1000
-//! - `MAYA_MCP_RETRIES`：除首次发送外的重发次数，默认 6
+//! - `MAYA_MCP_RETRIES`：除首次发送外的重发次数，默认 6（允许 0，表示只发一次）
+//! - `MAYA_MCP_PROBE_SECS`：后台监控间隔秒数，默认 30
+//! - `MAYA_MCP_PROBE_TIMEOUT_SECS`：单次探测超时秒数，默认 5
 //! - `MAYA_MCP_LOG_FILE`：日志文件路径，默认 %LOCALAPPDATA%\maya_mcp\maya_mcp.log
 
 mod log;

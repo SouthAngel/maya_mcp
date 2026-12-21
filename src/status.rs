@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::log_error;
-use crate::maya::MayaClient;
+use crate::maya::{MayaClient, env_u64};
 
 /// 历史样本保留数量
 pub const HISTORY_SIZE: usize = 10;
@@ -36,20 +36,12 @@ pub fn new_history() -> History {
     Arc::new(Mutex::new(VecDeque::new()))
 }
 
-fn read_env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(default)
-}
-
 pub fn probe_interval() -> Duration {
-    Duration::from_secs(read_env_u64("MAYA_MCP_PROBE_SECS", 30))
+    Duration::from_secs(env_u64("MAYA_MCP_PROBE_SECS", 30))
 }
 
 pub fn probe_timeout() -> Duration {
-    Duration::from_secs(read_env_u64("MAYA_MCP_PROBE_TIMEOUT_SECS", 5))
+    Duration::from_secs(env_u64("MAYA_MCP_PROBE_TIMEOUT_SECS", 5))
 }
 
 /// 单次实时探测：发送 UDP ping 并测量往返延迟；无响应即视为不可用。
@@ -91,7 +83,12 @@ async fn make_sample(client: &MayaClient) -> Sample {
 }
 
 /// 启动后台监控任务（首次探测立即执行）。
-pub fn spawn_monitor(client: MayaClient, interval: Duration, history: History) {
+///
+/// 探测一律改用 `probe_timeout()` 的短预算：若沿用调用方默认 client（120s 总超时 +
+/// 6 次重发，退避跨度约 127s），Maya 不可用时单次探测就会远超监控间隔本身，
+/// 既让"监控间隔"失真，也长期占着探测预算。
+pub fn spawn_monitor(mut client: MayaClient, interval: Duration, history: History) {
+    client.timeout = probe_timeout();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
