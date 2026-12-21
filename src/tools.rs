@@ -280,9 +280,9 @@ impl MayaMcp {
 #[tool_handler(
     router = self.tool_router,
     name = "maya-mcp",
-    version = "0.1.0",
+        version = "0.1.13",
     instructions = "该服务连接到一个已打开的 Maya 实例（通过 Maya 内运行的 listener 脚本），\
-        可在其中执行 Python / MEL 代码并查询场景。eval_python 的命名空间已预置 cmds/mel/om2。\
+        可在其中执行 Python / MEL 代码。eval_python 的命名空间已预置 cmds/mel/om2。\
         若连接失败，请提示用户在 Maya 中执行: p = r\"<路径>/maya/maya_mcp_listener.py\"; \
         exec(compile(open(p, \"rb\").read(), p, \"exec\"))"
 )]

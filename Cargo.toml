@@ -1,6 +1,6 @@
 [package]
 name = "maya_mcp"
-version = "0.1.0"
+version = "0.1.13"
 edition = "2024"
 description = "MCP server that evaluates MEL/Python scripts inside a running Maya instance"
 

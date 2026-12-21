@@ -303,9 +303,9 @@ def _run_python(code, args):
         if _batch_mode() and "must be passed a boolean argument" in err:
             # batch 下没有 idle 循环可用, 命令是在收包线程里跑的; 而 Maya 命令要求主线程,
             # 实测 2018/2024/2025 的 cmds.ls(long=True) 在非主线程都会报这个错。给出出路。
-            err += ("\n[batch/standalone] Maya 命令必须在主线程执行, 非主线程调用会让 bool flag "
-                    "被误解析(如 cmds.ls(long=True))。请改用 GUI Maya, 或换成 MEL 写法"
-                    "(mel.eval(\"ls -long\") 不受影响)。")
+            err += ("\n[batch/standalone] Maya commands must run on the main thread; off-thread "
+                    "calls misparse bool flags (e.g. cmds.ls(long=True)). Use GUI Maya, or the "
+                    "MEL form (mel.eval(\"ls -long\") is unaffected).")
         return {
             "ok": False,
             "error": err,
@@ -559,11 +559,19 @@ def bound_address():
 
 
 def _is_loopback(host):
-    """host 是否指向本机环回(127.x / localhost)。解析失败按非环回处理(宁可多警告)。"""
+    """host 是否指向本机环回(127.x / localhost)。
+
+    只做纯本地判断, 不做 DNS 解析: 本函数在 start() 持锁期间调用, gethostbyname
+    遇到解析慢的域名会冻结 Maya UI 数秒至数十秒。非数字 host 一律按非环回处理
+    (宁可多警告)。
+    """
+    if host == "localhost":
+        return True
     try:
-        return socket.gethostbyname(host).startswith("127.")
-    except Exception:
+        socket.inet_aton(host)
+    except socket.error:
         return False
+    return host.startswith("127.")
 
 
 def start(port=None, host=None, force=False):

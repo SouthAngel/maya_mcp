@@ -21,6 +21,9 @@ __pycache__/
 # Agent 本地记忆（会话产物，非项目源码）
 .workbuddy/
 
+# Maya 命令参考原始数据（本地解压使用，入库的是 cmds_doc.zip，走 Git LFS）
+/cmds_doc/
+
 # 系统
 Thumbs.db
 .DS_Store
